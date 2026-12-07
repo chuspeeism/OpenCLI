@@ -1388,7 +1388,7 @@ function selectOwnedContainerGroupCandidate(candidates) {
   })[0];
 }
 function isMissingTabGroupError(err) {
-  return err instanceof Error && /No group with id|group no longer exists/i.test(err.message);
+  return err instanceof Error && /No group with (?:specified )?id|group no longer exists/i.test(err.message);
 }
 async function collectOwnedGroupCandidates(role) {
   if (role === "automation") return [];

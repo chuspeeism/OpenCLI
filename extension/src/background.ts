@@ -687,7 +687,9 @@ function selectOwnedContainerGroupCandidate(candidates: OwnedContainerGroupCandi
 }
 
 function isMissingTabGroupError(err: unknown): boolean {
-  return err instanceof Error && /No group with id|group no longer exists/i.test(err.message);
+  // Chrome: "No group with id: N". Dia (Chromium-based) words it as
+  // "No group with specified id", so accept both.
+  return err instanceof Error && /No group with (?:specified )?id|group no longer exists/i.test(err.message);
 }
 
 async function collectOwnedGroupCandidates(role: OwnedWindowRole): Promise<OwnedContainerGroupCandidate[]> {

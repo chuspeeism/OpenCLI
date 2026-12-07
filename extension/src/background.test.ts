@@ -824,6 +824,36 @@ describe('background tab isolation', () => {
     expect(chrome.windows.create).not.toHaveBeenCalled();
   });
 
+  it('drops a closed owned group when the browser reports it with Dia wording', async () => {
+    // Dia (Chromium-based) rejects tabGroups.get for a closed group with
+    // "No group with specified id" instead of Chrome's "No group with id: N".
+    // The stale id must be pruned instead of failing every later command.
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+    await chrome.storage.session.set({
+      opencli_target_lease_registry_v2: {
+        version: 2,
+        contextId: 'user-default',
+        ownedContainers: {
+          interactive: { windowId: 7, groupIds: [400] },
+          automation: { windowId: null },
+        },
+        leases: {},
+      },
+    });
+
+    const mod = await import('./background');
+    await mod.__test__.reconcileTargetLeaseRegistry();
+    chrome.tabGroups.get.mockImplementation(async () => {
+      throw new Error('No group with specified id');
+    });
+
+    await expect(mod.__test__.resolveTabId(undefined, browserKey('dia-closed-group'), 'https://target.example'))
+      .resolves.toEqual(expect.any(Number));
+
+    expect(mod.__test__.getInteractiveContainer().groupIds).not.toContain(400);
+  });
+
   it('retains owned group ids when group inspection fails unexpectedly', async () => {
     const { chrome, groups } = createChromeMock();
     groups.push({ id: 400, windowId: 7, title: 'OpenCLI Browser', color: 'orange', collapsed: false });
