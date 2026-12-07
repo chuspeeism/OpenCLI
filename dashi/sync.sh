@@ -56,6 +56,8 @@ deploy() {
   [ -f $tmp/manifest.json ] && [ -f $tmp/dist/background.js ] || return 1
   # 版本号后面加 -dia，在 Dia 的扩展页面一眼认出是自建版
   node -e 'const fs=require("fs"),f=process.argv[1],m=JSON.parse(fs.readFileSync(f,"utf8"));m.version_name=m.version+"-dia";fs.writeFileSync(f,JSON.stringify(m,null,2)+"\n")' $tmp/manifest.json || return 1
+  # 扩展文件和 Dia 正在用的一模一样（上游只改了命令行），就不换、不打扰孙毅
+  if [ -d $OUT ] && diff -rq $tmp $OUT >/dev/null 2>&1; then rm -rf $tmp; return 2; fi
   [ -d $OUT ] && { rm -rf $OUT.old; mv $OUT $OUT.old || return 1; }
   mv $tmp $OUT && rm -rf $OUT.old
 }
@@ -77,7 +79,9 @@ cd $REPO 2>/dev/null || fail "no-repo" "找不到源码文件夹 $REPO"
 if [ "${1:-}" = deploy ]; then
   build; r=$?
   [ $r = 0 ] || fail "deploy-build-$(git rev-parse --short HEAD)-$r" "按当前代码构建没通过（第 $r 步）"
-  deploy || fail "deploy-copy" "更新 Dia 加载的文件夹失败"
+  deploy; r=$?
+  [ $r = 2 ] && { log "已按 $(git describe --tags --always) 重新构建，扩展和 Dia 正在用的一样，没换"; exit 0; }
+  [ $r = 0 ] || fail "deploy-copy" "更新 Dia 加载的文件夹失败"
   log "已按 $(git describe --tags --always) 重新构建，并更新了 Dia 加载的文件夹"
   exit 0
 fi
@@ -102,7 +106,9 @@ if [ -n "$(git status --porcelain extension/dist)" ]; then
   git add extension/dist && git commit -q -m "chore(dashi): 按 $latest 重新构建扩展"
 fi
 git push -q origin main >> $LOG 2>&1 || log "推到 GitHub 失败，下次同步时会一起推"
-deploy || fail "deploy-$latest" "合入 $latest 后，更新 Dia 加载的文件夹失败"
+deploy; r=$?
+if [ $r = 2 ]; then log "已同步到 $latest；这一版只改了命令行，扩展没变，不用重新加载"; exit 0; fi
+[ $r = 0 ] || fail "deploy-$latest" "合入 $latest 后，更新 Dia 加载的文件夹失败"
 
 ver=$(node -p 'require("./extension/manifest.json").version')
 log "已同步到 $latest（扩展 $ver），等孙毅在 Dia 里点重新加载"
