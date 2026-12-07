@@ -11,9 +11,9 @@
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/bin:$HOME/Tools/bin
 REPO=${OPENCLI_REPO:-$HOME/dev/OpenCLI}
 OUT=${OPENCLI_DIA_EXT:-$HOME/dev/opencli-dia-extension}     # Dia 加载的就是这个文件夹，别手改
-LOG=$HOME/Library/Logs/opencli-dia-sync.log
-STATE=$HOME/Library/Logs/opencli-dia-sync.notified
-NOTIFY=$HOME/.claude/feishu-notify/notify.sh
+LOG=${OPENCLI_SYNC_LOG:-$HOME/Library/Logs/opencli-dia-sync.log}
+STATE=${OPENCLI_SYNC_STATE:-$HOME/Library/Logs/opencli-dia-sync.notified}
+NOTIFY=${OPENCLI_SYNC_NOTIFY:-$HOME/.claude/feishu-notify/notify.sh}   # 测试时可换成别的程序
 FIX='No group with (?:specified )?id'                         # 我们的修复，构建结果里必须有这句
 
 log() { print -r -- "$(date '+%F %T') $*" >> $LOG; }
