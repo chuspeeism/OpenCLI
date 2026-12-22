@@ -2,8 +2,20 @@
  * Shared constants used across explore, synthesize, and pipeline modules.
  */
 
+/** Per-request deadline for Node pipeline fetches. */
+export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+
+/** Per-request deadline for page.fetchJson and browser pipeline batches. */
+export const DEFAULT_BROWSER_FETCH_TIMEOUT_MS = 15_000;
+
 /** Default daemon port for HTTP/WebSocket communication with browser extension */
 export const DEFAULT_DAEMON_PORT = 19825;
+
+/** Official Chrome Web Store extension ID for OpenCLI Browser Bridge. */
+export const OFFICIAL_EXTENSION_ID = 'ildkmabpimmkaediidaifkhjpohdnifk';
+
+/** Chrome / Chromium extension IDs are 32 lowercase characters in [a-p]. */
+export const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/;
 
 /**
  * Loopback address the daemon binds and every client dials: the CLI transport

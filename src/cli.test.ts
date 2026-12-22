@@ -1,16 +1,39 @@
-import { clearAllHooks, onBeforeExecute, onAfterExecute, type HookContext } from './hooks.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { PassThrough, Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import { JSDOM } from 'jsdom';
 import yaml from 'js-yaml';
+import { BasePage } from './browser/base-page.js';
+import { assertBrowserDispatch, browserCommandScope } from './browser/command-scope.js';
+import { buildEvaluateExpression } from './browser/utils.js';
 import { cli, getRegistry, Strategy } from './registry.js';
 import { BrowserCommandError } from './browser/daemon-client.js';
-import type { IPage } from './types.js';
+import type { BrowserCookie, BrowserDialogResult, BrowserEvaluateFunction, IPage, ScreenshotOptions } from './types.js';
 import { TargetError } from './browser/target-errors.js';
 import { PKG_VERSION } from './version.js';
 import { getSessionLeaseKey } from './session-lease.js';
+
+// Commands consult both the environment and the current user's profile on disk.
+// Isolate the whole CLI surface, including commands that set a different HOME.
+beforeEach(() => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-cli-'));
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('USERPROFILE', home);
+  vi.stubEnv('OPENCLI_CONFIG_DIR', undefined);
+  const cache = path.join(home, 'cache');
+  fs.mkdirSync(cache);
+  vi.stubEnv('OPENCLI_CACHE_DIR', cache);
+  vi.stubEnv('OPENCLI_PROFILE', undefined);
+  vi.stubEnv('OPENCLI_CDP_ENDPOINT', undefined);
+  vi.stubEnv('OPENCLI_WINDOW', undefined);
+  return () => {
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  };
+});
 
 const {
   mockBrowserConnect,
@@ -84,7 +107,7 @@ describe('createProgram root help descriptions', () => {
     expect(descriptionFor(program, 'browser')).not.toContain('verify');
     expect(descriptionFor(program, 'browser')).not.toContain('Browser control');
     expect(descriptionFor(program, 'auth')).toBe('refresh, status');
-    expect(descriptionFor(program, 'plugin')).toBe('create, install, list, uninstall, update');
+    expect(descriptionFor(program, 'plugin')).toBeUndefined();
     expect(descriptionFor(program, 'adapter')).toBe('check, eject, init, reset, status, test');
     expect(descriptionFor(program, 'profile')).toBe('list, rename, use');
     expect(descriptionFor(program, 'daemon')).toBe('restart, status, stop');
@@ -369,7 +392,7 @@ describe('createProgram root help descriptions', () => {
     }
   });
 
-  it('separates command args from common options in structured help', () => {
+  it('separates command args from common options in structured help', async () => {
     const registry = getRegistry();
     const snapshot = new Map(registry);
     const argv = process.argv;
@@ -391,11 +414,11 @@ describe('createProgram root help descriptions', () => {
       });
 
       const program = createProgram('', '');
-      const site = program.commands.find(cmd => cmd.name() === 'bilibili');
-      const command = site!.commands.find(cmd => cmd.name() === 'video');
-      expect(command).toBeTruthy();
       process.argv = ['node', 'opencli', 'bilibili', 'video', '--help', '-f', 'yaml'];
-      const data = yaml.load(command!.helpInformation()) as any;
+      let output = '';
+      program.commands.find(cmd => cmd.name() === 'bilibili')!.configureOutput({ writeOut: text => { output += text; } });
+      await expect(program.parseAsync(process.argv)).rejects.toMatchObject({ code: 'commander.helpDisplayed' });
+      const data = yaml.load(output) as any;
 
       expect(data.usage).toBe('opencli bilibili video <bvid> [options]');
       expect(data.browser).toBe(true);
@@ -461,7 +484,36 @@ describe('createProgram root help descriptions', () => {
         usage: 'opencli browser click [target] [options]',
         positionals: [{ name: 'target' }],
       });
-      expect(click.command_options.map((option: any) => option.name)).toEqual(['role', 'name', 'label', 'text', 'testid', 'nth', 'tab', 'session', 'window', 'profile']);
+      expect(click.command_options.map((option: any) => option.name)).toEqual([
+        'role',
+        'name',
+        'exact',
+        'label',
+        'text',
+        'placeholder',
+        'alt',
+        'title',
+        'testid',
+        'nth',
+        'tab',
+        'session',
+        'window',
+        'profile',
+      ]);
+      expect(data.commands.find((cmd: any) => cmd.name === 'open')).toMatchObject({
+        aliases: ['goto'],
+      });
+      expect(data.commands.map((cmd: any) => cmd.name)).toEqual(expect.arrayContaining([
+        'run-code',
+        'snapshot',
+        'finish',
+        'press',
+        'clear',
+        'scroll-to',
+        'reload',
+        'forward',
+        'dialog',
+      ]));
 
       const tabList = data.commands.find((cmd: any) => cmd.name === 'tab list');
       expect(tabList).toMatchObject({
@@ -474,6 +526,7 @@ describe('createProgram root help descriptions', () => {
       expect(getText).toMatchObject({
         command: 'opencli browser get text',
         positionals: [{ name: 'target' }],
+        command_options: expect.arrayContaining([expect.objectContaining({ name: 'raw', flags: '--raw' })]),
       });
       expect(data.structured_help).toMatchObject({
         formats: ['yaml', 'json'],
@@ -500,10 +553,11 @@ describe('createProgram root help descriptions', () => {
         group: 'tab',
         command: 'opencli browser tab',
         usage: 'opencli browser tab <command> [args] [options]',
-        command_count: 4,
+        command_count: 5,
       });
       expect(data.commands.map((cmd: any) => cmd.name)).toEqual([
         'tab close',
+        'tab finish',
         'tab list',
         'tab new',
         'tab select',
@@ -545,7 +599,22 @@ describe('createProgram root help descriptions', () => {
           usage: 'opencli browser click --help -f json',
         },
       });
-      expect(data.command_options.map((option: any) => option.name)).toEqual(['role', 'name', 'label', 'text', 'testid', 'nth', 'tab', 'session', 'window', 'profile']);
+      expect(data.command_options.map((option: any) => option.name)).toEqual([
+        'role',
+        'name',
+        'exact',
+        'label',
+        'text',
+        'placeholder',
+        'alt',
+        'title',
+        'testid',
+        'nth',
+        'tab',
+        'session',
+        'window',
+        'profile',
+      ]);
       // session is hidden; only `window` surfaces as a namespace option.
       expect(data.namespace_options.map((option: any) => option.name)).toEqual(['session', 'window']);
       expect(data.global_options.map((option: any) => option.name)).toContain('profile');
@@ -575,34 +644,6 @@ describe('createProgram root help descriptions', () => {
       });
       expect(data.commands.map((cmd: any) => cmd.name)).toEqual(['restart', 'status', 'stop']);
       expect(data.global_options.map((option: any) => option.name)).toEqual(expect.arrayContaining(['version', 'profile']));
-    } finally {
-      process.argv = argv;
-    }
-  });
-
-  it('renders plugin namespace structured help with positional + option leaves', () => {
-    const argv = process.argv;
-    try {
-      const program = createProgram('', '');
-      const plugin = program.commands.find(cmd => cmd.name() === 'plugin')!;
-      expect(plugin).toBeTruthy();
-
-      process.argv = ['node', 'opencli', 'plugin', '--help', '-f', 'yaml'];
-      const data = yaml.load(plugin.helpInformation()) as any;
-
-      expect(data).toMatchObject({
-        namespace: 'plugin',
-        command: 'opencli plugin',
-        description: 'Manage OpenCLI plugins',
-        namespace_options: [],
-      });
-      expect(data.commands.map((cmd: any) => cmd.name)).toEqual(['create', 'install', 'list', 'uninstall', 'update']);
-      const update = data.commands.find((cmd: any) => cmd.name === 'update');
-      expect(update).toMatchObject({
-        usage: 'opencli plugin update [name] [options]',
-        positionals: [{ name: 'name' }],
-      });
-      expect(update.command_options.map((option: any) => option.name)).toEqual(['all']);
     } finally {
       process.argv = argv;
     }
@@ -698,11 +739,11 @@ describe('resolveBrowserVerifyInvocation', () => {
     });
   });
 
-  it('falls back to the local tsx binary in source checkouts on Windows', () => {
+  it('falls back to the local tsx JS entrypoint via Node in source checkouts on Windows without shell', () => {
     const projectRoot = path.join('repo-root');
     const exists = new Set([
       path.join(projectRoot, 'src', 'main.ts'),
-      path.join(projectRoot, 'node_modules', '.bin', 'tsx.cmd'),
+      path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs'),
     ]);
 
     expect(resolveBrowserVerifyInvocation({
@@ -710,14 +751,13 @@ describe('resolveBrowserVerifyInvocation', () => {
       platform: 'win32',
       fileExists: (candidate) => exists.has(candidate),
     })).toEqual({
-      binary: path.join(projectRoot, 'node_modules', '.bin', 'tsx.cmd'),
-      args: [path.join(projectRoot, 'src', 'main.ts')],
+      binary: process.execPath,
+      args: [path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs'), path.join(projectRoot, 'src', 'main.ts')],
       cwd: projectRoot,
-      shell: true,
     });
   });
 
-  it('falls back to npx tsx when local tsx is unavailable', () => {
+  it('falls back to Node --import tsx/esm when local tsx CLI is unavailable', () => {
     const projectRoot = path.join('repo-root');
     const exists = new Set([
       path.join(projectRoot, 'src', 'main.ts'),
@@ -725,11 +765,11 @@ describe('resolveBrowserVerifyInvocation', () => {
 
     expect(resolveBrowserVerifyInvocation({
       projectRoot,
-      platform: 'linux',
+      platform: 'win32',
       fileExists: (candidate) => exists.has(candidate),
     })).toEqual({
-      binary: 'npx',
-      args: ['tsx', path.join(projectRoot, 'src', 'main.ts')],
+      binary: process.execPath,
+      args: ['--import', 'tsx/esm', path.join(projectRoot, 'src', 'main.ts')],
       cwd: projectRoot,
     });
   });
@@ -1097,12 +1137,10 @@ describe('browser tab targeting commands', () => {
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-tab-state-'));
     consoleLogSpy.mockClear();
     stderrSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
-    delete process.env.OPENCLI_WINDOW;
     mockBindTab.mockReset().mockResolvedValue({
       session: 'test',
       page: 'tab-2',
@@ -1499,6 +1537,30 @@ describe('browser tab targeting commands', () => {
     expect(process.exitCode).toBe(2);
   });
 
+  describe('with OPENCLI_CDP_ENDPOINT set', () => {
+    beforeEach(() => {
+      vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'http://127.0.0.1:9333');
+      mockFetchDaemonStatus.mockResolvedValue(null);
+    });
+
+    it.each([
+      ['page commands', ['--session', 'test', 'state']],
+      ['session commands', ['--session', 'test', 'unbind']],
+      ['session listing', ['session', 'list']],
+      ['native chrome commands', ['chrome', 'describe']],
+    ])('refuses %s instead of driving the extension-connected Chrome', async (_label, argv) => {
+      const program = createProgram('', '');
+
+      await program.parseAsync(['node', 'opencli', 'browser', ...argv]);
+
+      expect(mockBrowserConnect).not.toHaveBeenCalled();
+      expect(mockSendCommand).not.toHaveBeenCalled();
+      expect(mockFetchDaemonStatus).not.toHaveBeenCalled();
+      expect(lastJsonLog().error).toMatchObject({ code: 'cdp_endpoint_unsupported', exitCode: 78 });
+      expect(process.exitCode).toBe(78);
+    });
+  });
+
   it('accepts JavaScript dialogs through the browser dialog command', async () => {
     const program = createProgram('', '');
 
@@ -1569,79 +1631,146 @@ describe('browser tab targeting commands', () => {
     expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page":"tab-3"');
   });
 
-  afterEach(() => clearAllHooks());
-
-  it('awaits browser hooks before connecting and exposes positional URL and final output', async () => {
-    let release!: () => void;
-    let entered!: () => void;
-    const ready = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    let beforeContext: HookContext | undefined;
-    onBeforeExecute(async context => { beforeContext = context; context.marker = 'shared'; entered(); await gate; });
-    const after = vi.fn(); onAfterExecute(after);
-    const running = createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com/path']);
-    await ready;
-    expect(mockBrowserConnect).not.toHaveBeenCalled();
-    expect(beforeContext).toMatchObject({ command: 'browser/open', args: { url: 'https://example.com/path', session: 'test' } });
-    release(); await running;
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][0]).toBe(beforeContext);
-    expect(after.mock.calls[0][0]).toMatchObject({ marker: 'shared', startedAt: expect.any(Number), finishedAt: expect.any(Number) });
-    expect(after.mock.calls[0][1]).toEqual(lastJsonLog());
-  });
-
-  it.each(['bind', 'unbind'])('emits both lifecycle hooks for session command %s', async name => {
-    const before = vi.fn((_context: HookContext) => { expect(mockBrowserConnect).not.toHaveBeenCalled(); });
-    const after = vi.fn(); onBeforeExecute(before); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', name]);
-    expect(before).toHaveBeenCalledTimes(1);
-    expect(before.mock.calls[0]?.[0]).toMatchObject({ command: `browser/${name}`, args: { session: 'test' } });
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][1]).toEqual(lastJsonLog());
-  });
-
-  it('emits nested native Chrome command names and positional arguments', async () => {
-    const before = vi.fn(); const after = vi.fn(); onBeforeExecute(before); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', 'chrome', 'call', 'tabs.query', '[{}]']);
-    expect(before.mock.calls[0][0]).toMatchObject({ command: 'browser/chrome/call', args: { method: 'tabs.query', args: '[{}]' } });
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][1]).toEqual({ closed: true });
-  });
-
-  it('reports handled native validation failures to the after hook', async () => {
-    const after = vi.fn(); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', 'chrome', 'call', 'tabs.query', 'invalid-json']);
-    expect(mockSendCommand).not.toHaveBeenCalled();
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][0]).toMatchObject({ error: { code: 'invalid_args' }, finishedAt: expect.any(Number) });
-  });
-
-  it('reports browser connection failure to the after hook', async () => {
-    mockBrowserConnect.mockRejectedValueOnce(new Error('offline browser'));
-    const after = vi.fn(); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][0]).toMatchObject({ error: { message: 'offline browser' } });
-    expect(browserState.page?.goto).not.toHaveBeenCalled();
-  });
-
-  it('preserves the non-blocking contract when a browser hook throws', async () => {
-    onBeforeExecute(() => { throw new Error('plugin failed'); });
-    const after = vi.fn(); onAfterExecute(after);
-    await createProgram('', '').parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
-    expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com');
-    expect(after).toHaveBeenCalledTimes(1);
-    expect(after.mock.calls[0][0].error).toBeUndefined();
-  });
-
   it('prints the resolved target ID when browser open creates or navigates a tab', async () => {
     const program = createProgram('', '');
 
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com']);
 
+    expect(browserState.page?.newTab).not.toHaveBeenCalled();
     expect(browserState.page?.goto).toHaveBeenCalledWith('https://example.com');
     expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"url":"https://one.example"');
     expect(consoleLogSpy.mock.calls.flat().join('\n')).toContain('"page":"tab-1"');
+  });
+
+  it('opens a fresh automation tab before capture and navigation when --fresh is set', async () => {
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'tab', 'select', 'tab-2']);
+    consoleLogSpy.mockClear();
+
+    const callOrder: string[] = [];
+    let activePage: string | undefined;
+    browserState.page = {
+      ...browserState.page,
+      newTab: vi.fn(async (url?: string, opts?: { fresh?: boolean }) => {
+        callOrder.push(`newTab:${String(url)}:${Boolean(opts?.fresh)}`);
+        return 'tab-fresh';
+      }),
+      setActivePage: vi.fn((target?: string) => {
+        callOrder.push(`setActivePage:${String(target)}`);
+        activePage = target;
+      }),
+      getActivePage: vi.fn(() => activePage),
+      startNetworkCapture: vi.fn(async () => {
+        callOrder.push(`capture:${String(activePage)}`);
+        return true;
+      }),
+      goto: vi.fn(async (url: string, opts?: { allowStaleRetry?: boolean }) => {
+        callOrder.push(`goto:${String(activePage)}:${url}:staleRetry=${String(opts?.allowStaleRetry)}`);
+      }),
+      wait: vi.fn(async () => {}),
+      getCurrentUrl: vi.fn(async () => 'https://example.com/fresh'),
+    } as unknown as IPage;
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com/fresh', '--fresh']);
+
+    expect(callOrder).toEqual([
+      'newTab:undefined:true',
+      'setActivePage:tab-fresh',
+      'capture:tab-fresh',
+      'goto:tab-fresh:https://example.com/fresh:staleRetry=false',
+    ]);
+    expect(lastJsonLog()).toEqual({
+      url: 'https://example.com/fresh',
+      page: 'tab-fresh',
+    });
+  });
+
+  it('injects the fallback JS network interceptor on --fresh when session capture is unavailable', async () => {
+    let activePage: string | undefined;
+    browserState.page = {
+      ...browserState.page,
+      newTab: vi.fn(async () => 'tab-fresh'),
+      setActivePage: vi.fn((target?: string) => { activePage = target; }),
+      getActivePage: vi.fn(() => activePage),
+      startNetworkCapture: vi.fn(async () => false),
+      goto: vi.fn(async () => {}),
+      wait: vi.fn(async () => {}),
+      evaluate: vi.fn(async () => {}),
+      getCurrentUrl: vi.fn(async () => 'https://example.com/fallback'),
+    } as unknown as IPage;
+
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com/fallback', '--fresh']);
+
+    expect(browserState.page?.evaluate).toHaveBeenCalledTimes(1);
+    expect(lastJsonLog()).toEqual({
+      url: 'https://example.com/fallback',
+      page: 'tab-fresh',
+    });
+  });
+
+  it('rejects combining --fresh with --tab before connecting to the browser bridge', async () => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com', '--fresh', '--tab', 'tab-1']);
+
+    expect(mockBrowserConnect).not.toHaveBeenCalled();
+    expect(browserState.page?.newTab).not.toHaveBeenCalled();
+    expect(browserState.page?.goto).not.toHaveBeenCalled();
+    expect(lastJsonLog().error).toMatchObject({
+      code: 'invalid_args',
+      message: expect.stringContaining('--fresh'),
+    });
+    expect(process.exitCode).toBe(2);
+  });
+
+  it.each(['', '   '])('rejects combining --fresh with an empty/whitespace --tab option (%j) before connecting', async (tabArg) => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com', '--fresh', '--tab', tabArg]);
+
+    expect(mockBrowserConnect).not.toHaveBeenCalled();
+    expect(lastJsonLog().error.code).toBe('invalid_args');
+    expect(process.exitCode).toBe(2);
+  });
+
+  it('exposes --fresh in structured browser open help', () => {
+    const argv = process.argv;
+    try {
+      const program = createProgram('', '');
+      const browser = program.commands.find(cmd => cmd.name() === 'browser')!;
+      const openCmd = browser.commands.find(cmd => cmd.name() === 'open')!;
+      process.argv = ['node', 'opencli', 'browser', '--session', 'test', 'open', '--help', '-f', 'json'];
+      const data = JSON.parse(openCmd.helpInformation());
+      expect(data.command_options.map((option: any) => option.name)).toContain('fresh');
+    } finally {
+      process.argv = argv;
+    }
+  });
+
+  it.each(['file:///local', 'https://'])('rejects %s before allocating a fresh tab', async url => {
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', url, '--fresh']);
+
+    expect(browserState.page?.newTab).not.toHaveBeenCalled();
+    expect(browserState.page?.goto).not.toHaveBeenCalled();
+    expect(lastJsonLog().error.code).toBe('invalid_args');
+    expect(process.exitCode).toBe(2);
+  });
+
+  it('fails clearly when browser open --fresh runs on a page that cannot create tabs', async () => {
+    browserState.page = {
+      ...browserState.page,
+      newTab: undefined,
+    } as unknown as IPage;
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'open', 'https://example.com', '--fresh']);
+
+    expect(browserState.page?.goto).not.toHaveBeenCalled();
+    expect(lastJsonLog().error.message).toContain('does not support opening a fresh tab');
+    expect(process.exitCode).toBe(1);
   });
 
   it('lists cross-origin frames via browser frames', async () => {
@@ -1925,7 +2054,6 @@ describe('browser network command', () => {
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-browser-net-'));
     consoleLogSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
@@ -2590,7 +2718,6 @@ describe('browser get html command', () => {
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-html-'));
     consoleLogSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
@@ -2738,7 +2865,7 @@ describe('browser get html command', () => {
 // Each block spies console.log, mocks the IPage surface it touches, and
 // parses the last stringified call to inspect the JSON envelope — the
 // canonical agent-facing contract for the selector-first commands.
-function installSelectorFirstTestHarness(label: string, pageOverrides: () => Partial<IPage>) {
+function installSelectorFirstTestHarness(pageOverrides: () => Partial<IPage>) {
   const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
   function lastLogArg(): unknown {
@@ -2756,7 +2883,6 @@ function installSelectorFirstTestHarness(label: string, pageOverrides: () => Par
 
   beforeEach(() => {
     process.exitCode = undefined;
-    process.env.OPENCLI_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), `opencli-${label}-`));
     consoleLogSpy.mockClear();
     mockBrowserConnect.mockClear();
     mockBrowserClose.mockReset().mockResolvedValue(undefined);
@@ -2774,7 +2900,7 @@ function installSelectorFirstTestHarness(label: string, pageOverrides: () => Par
 }
 
 describe('browser find command', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('find', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn(),
   }));
 
@@ -2880,7 +3006,7 @@ describe('browser find command', () => {
 });
 
 describe('browser get text/value/attributes commands', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('get-sel', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn(),
   }));
 
@@ -2895,6 +3021,21 @@ describe('browser get text/value/attributes commands', () => {
     await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'get', 'text', '7']);
 
     expect(lastJsonLog()).toEqual({ value: 'Hello world', matches_n: 1, match_level: 'exact' });
+  });
+
+  it.each([
+    { flags: [], value: '' },
+    { flags: ['--raw'], value: 'explicit raw data' },
+  ])('returns "$value" through get text with $flags', async ({ flags, value }) => {
+    const evaluate = vi.mocked(browserState.page!.evaluate);
+    evaluate.mockResolvedValueOnce({ ok: true, matches_n: 1, match_level: 'exact' });
+    evaluate.mockImplementationOnce(async (js) => {
+      const element = { innerText: '', textContent: 'explicit raw data' };
+      return new Function('window', 'return (' + js + ')')({ __resolved: element });
+    });
+    const program = createProgram('', '');
+    await program.parseAsync(['node', 'opencli', 'browser', 'get', 'text', '7', ...flags, '--session', 'test']);
+    expect(lastJsonLog()).toEqual({ value, matches_n: 1, match_level: 'exact' });
   });
 
   it('resolves a semantic locator to a ref before get text', async () => {
@@ -3004,7 +3145,7 @@ describe('browser get text/value/attributes commands', () => {
 });
 
 describe('browser click/type commands', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('click-type', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn().mockResolvedValue(false),
     click: vi.fn().mockResolvedValue({ matches_n: 1, match_level: 'exact' }),
     dblClick: vi.fn().mockResolvedValue({ matches_n: 1, match_level: 'exact' }),
@@ -3019,6 +3160,17 @@ describe('browser click/type commands', () => {
       matches_n: 1,
       match_level: 'exact',
       multiple: false,
+    }),
+    pasteFiles: vi.fn().mockResolvedValue({
+      pasted: true,
+      files: 1,
+      file_names: ['shot.png'],
+      mime_types: ['image/png'],
+      total_bytes: 4,
+      target: 'activeElement',
+      target_tag: 'textarea',
+      focused: true,
+      default_prevented: true,
     }),
     drag: vi.fn().mockResolvedValue({
       dragged: true,
@@ -3120,7 +3272,7 @@ describe('browser click/type commands', () => {
   });
 
   it('upload: treats the first positional as a file when using semantic locator flags', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-upload-semantic-'));
+    const dir = os.homedir();
     const file = path.join(dir, 'receipt.pdf');
     fs.writeFileSync(file, 'pdf');
     (browserState.page!.evaluate as any).mockResolvedValueOnce({
@@ -3360,7 +3512,7 @@ describe('browser click/type commands', () => {
   });
 
   it('upload: validates local files and delegates to page.uploadFiles', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-upload-'));
+    const dir = os.homedir();
     const file = path.join(dir, 'receipt.pdf');
     fs.writeFileSync(file, 'pdf');
     (browserState.page!.uploadFiles as any).mockResolvedValueOnce({
@@ -3396,6 +3548,68 @@ describe('browser click/type commands', () => {
     expect(lastJsonLog().error.code).toBe('file_not_found');
     expect(browserState.page!.uploadFiles).not.toHaveBeenCalled();
     expect(process.exitCode).toBeDefined();
+  });
+
+  it('paste: pastes multiple local files into the currently focused element by default (#1843)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-paste-'));
+    const f1 = path.join(dir, 'a.png');
+    const f2 = path.join(dir, 'b.pdf');
+    fs.writeFileSync(f1, 'png');
+    fs.writeFileSync(f2, 'pdf');
+    (browserState.page!.pasteFiles as any).mockResolvedValueOnce({
+      pasted: true,
+      files: 2,
+      file_names: ['a.png', 'b.pdf'],
+      mime_types: ['image/png', 'application/pdf'],
+      total_bytes: 6,
+      target: 'activeElement',
+      target_tag: 'textarea',
+      focused: true,
+      default_prevented: true,
+    });
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', f1, f2]);
+
+    expect(browserState.page!.pasteFiles).toHaveBeenCalledWith([f1, f2], {});
+    expect(lastJsonLog()).toMatchObject({ pasted: true, files: 2, target: 'activeElement' });
+  });
+
+  it('paste: resolves --target and semantic locators and forwards them to page.pasteFiles (#1843)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-paste-target-'));
+    const f1 = path.join(dir, 'shot.png');
+    fs.writeFileSync(f1, 'png');
+    (browserState.page!.evaluate as any).mockResolvedValueOnce({
+      matches_n: 1,
+      entries: [
+        { nth: 0, ref: 44, tag: 'div', role: 'textbox', text: 'Message', attrs: {}, visible: true },
+      ],
+    });
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '--role', 'textbox', '--name', 'Message', f1]);
+    expect(browserState.page!.pasteFiles).toHaveBeenCalledWith([f1], { target: '44' });
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '--target', '#composer', '--nth', '1', f1]);
+    expect(browserState.page!.pasteFiles).toHaveBeenCalledWith([f1], { target: '#composer', nth: 1 });
+  });
+
+  it('paste: rejects missing files, conflicting target flags, and --nth without target before touching the page (#1843)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-paste-err-'));
+    const f1 = path.join(dir, 'ok.png');
+    fs.writeFileSync(f1, 'png');
+    const program = createProgram('', '');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '/tmp/opencli-missing-paste-file']);
+    expect(lastJsonLog().error.code).toBe('file_not_found');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '--target', '#a', '--role', 'textbox', f1]);
+    expect(lastJsonLog().error.code).toBe('usage_error');
+
+    await program.parseAsync(['node', 'opencli', 'browser', '--session', 'test', 'paste', '--nth', '1', f1]);
+    expect(lastJsonLog().error.code).toBe('usage_error');
+
+    expect(browserState.page!.pasteFiles).not.toHaveBeenCalled();
   });
 
   it('drag: delegates to page.drag and forwards source/target nth options', async () => {
@@ -3546,7 +3760,7 @@ describe('browser click/type commands', () => {
 });
 
 describe('browser select command', () => {
-  const { lastJsonLog } = installSelectorFirstTestHarness('select', () => ({
+  const { lastJsonLog } = installSelectorFirstTestHarness(() => ({
     evaluate: vi.fn(),
   }));
 
@@ -3675,5 +3889,897 @@ describe('normalizeVerifyRows', () => {
 
   it('wraps a single object as a one-row array', () => {
     expect(normalizeVerifyRows({ ok: true })).toEqual([{ ok: true }]);
+  });
+});
+
+class JsdomCliTestPage extends BasePage {
+  readonly dom: JSDOM;
+  readonly session = 'test';
+  dialogState: BrowserDialogResult = { open: false, dialog: null };
+
+  constructor(html: string, initialUrl = 'https://app.example/start') {
+    super();
+    this.dom = new JSDOM(html, { url: initialUrl, runScripts: 'dangerously' });
+    this._lastUrl = initialUrl;
+    this.dom.window.Element.prototype.getBoundingClientRect = function () {
+      return new this.ownerDocument.defaultView!.DOMRect(10, 10, 120, 32);
+    };
+    this.dom.window.Element.prototype.scrollIntoView = function () {};
+  }
+
+  async goto(url: string): Promise<void> {
+    this._lastUrl = url;
+    this.dom.reconfigure({ url });
+  }
+
+  async evaluate<T = unknown>(js: string): Promise<T>;
+  async evaluate<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, ...args: Args): Promise<Awaited<T>>;
+  async evaluate(input: string | BrowserEvaluateFunction<unknown[], unknown>, ...args: unknown[]): Promise<unknown> {
+    if (this.dialogState.open) {
+      throw Object.assign(new Error('JavaScript dialog is open'), { code: 'javascript_dialog_open' });
+    }
+    return await this.dom.window.eval(buildEvaluateExpression(input, args));
+  }
+
+  async handleDialog(action: 'status' | 'accept' | 'dismiss' = 'status'): Promise<BrowserDialogResult> {
+    if (action === 'status') return this.dialogState;
+    const prev = this.dialogState.dialog;
+    this.dialogState = { open: false, dialog: null };
+    return { open: false, handled: action, dialog: prev };
+  }
+
+  async getCookies(): Promise<BrowserCookie[]> { return []; }
+  async screenshot(_opts?: ScreenshotOptions): Promise<string> { return ''; }
+  async tabs(): Promise<unknown[]> { return [{ page: 'tab-1', active: true }]; }
+  async selectTab(): Promise<void> {}
+}
+
+describe('Playwright-aligned browser CLI commands (Wave 2B)', () => {
+  const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const openDoms: JSDOM[] = [];
+
+  function lastEnvelope(): any {
+    const calls = consoleLogSpy.mock.calls;
+    if (calls.length === 0) throw new Error('expected console.log output');
+    return JSON.parse(String(calls[calls.length - 1][0]));
+  }
+
+  function lastData(): any {
+    const env = lastEnvelope();
+    return env.ok ? env.data : env;
+  }
+
+  beforeEach(() => {
+    process.exitCode = undefined;
+    consoleLogSpy.mockClear();
+    mockBrowserConnect.mockClear();
+    mockBindTab.mockReset().mockResolvedValue({
+      page: 'tab-9',
+      url: 'https://mail.example/inbox',
+      title: 'Mail',
+    });
+  });
+
+  afterEach(() => {
+    for (const d of openDoms.splice(0)) d.window.close();
+  });
+
+  describe('browser run-code', () => {
+    it('executes async (page, arg) => ... with --arg, console capture, post-run changes, and snake_case truncation metadata', async () => {
+      const page = new JsdomCliTestPage(`
+        <!doctype html>
+        <html>
+          <head><title>Search</title></head>
+          <body>
+            <input placeholder="Search docs" value="" />
+            <button type="button">Go</button>
+            <button type="button">Go faster</button>
+          </body>
+        </html>
+      `);
+      openDoms.push(page.dom);
+      page.dom.window.document.querySelectorAll('button')[0]!.addEventListener('click', () => {
+        const q = (page.dom.window.document.querySelector('input') as HTMLInputElement).value;
+        page.dom.window.document.title = `Results: ${q}`;
+        page.dom.reconfigure({ url: `https://app.example/search?q=${encodeURIComponent(q)}` });
+      });
+      browserState.page = page;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'run-code',
+        `async (page, arg) => {
+          console.log('query', arg.q);
+          await page.getByPlaceholder('Search docs').fill(arg.q);
+          await page.getByRole('button', { name: 'Go', exact: true }).click();
+          return 'item:'.repeat(40);
+        }`,
+        '--arg', '{"q":"opencli"}',
+        '--max-chars', '30',
+      ]);
+
+      expect(process.exitCode).toBeUndefined();
+      const out = lastData();
+      expect(out).toEqual({
+        result: 'item:'.repeat(40).slice(0, 30),
+        truncated: true,
+        total_chars: 200,
+        logs: [{ level: 'log', text: 'query opencli' }],
+        changes: {
+          url: 'https://app.example/search?q=opencli',
+          title: 'Results: opencli',
+          navigated: true,
+          dialog: null,
+        },
+      });
+      expect(out).not.toHaveProperty('totalChars');
+    });
+
+    it('reads snippets from --file, explicit "-" stdin, and piped stdin when [code] is omitted', async () => {
+      const page = new JsdomCliTestPage('<html><head><title>File & Stdin</title></head><body></body></html>');
+      openDoms.push(page.dom);
+      browserState.page = page;
+
+      const scriptFile = path.join(os.homedir(), 'snippet.js');
+      fs.writeFileSync(scriptFile, 'return await page.title();', 'utf-8');
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'run-code', '--file', scriptFile,
+      ]);
+      expect(lastData().result).toBe('File & Stdin');
+
+      const origStdin = process.stdin;
+      try {
+        consoleLogSpy.mockClear();
+        Object.defineProperty(process, 'stdin', {
+          value: Readable.from(['return (await page.title()) + " (dash)";']),
+          configurable: true,
+        });
+        await createProgram('', '').parseAsync([
+          'node', 'opencli', 'browser', '--session', 'test', 'run-code', '-',
+        ]);
+        expect(lastData().result).toBe('File & Stdin (dash)');
+
+        consoleLogSpy.mockClear();
+        Object.defineProperty(process, 'stdin', {
+          value: Readable.from(['return (await page.title()) + " (piped)";']),
+          configurable: true,
+        });
+        await createProgram('', '').parseAsync([
+          'node', 'opencli', 'browser', '--session', 'test', 'run-code',
+        ]);
+        expect(lastData().result).toBe('File & Stdin (piped)');
+      } finally {
+        Object.defineProperty(process, 'stdin', { value: origStdin, configurable: true });
+      }
+    });
+
+    it('fails with usage_error (exit 2) on invalid --arg JSON, missing code, or [code] + --file conflict', async () => {
+      const page = new JsdomCliTestPage('<html><body></body></html>');
+      openDoms.push(page.dom);
+      browserState.page = page;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'run-code', 'return 1;', '--arg', '{bad-json',
+      ]);
+      expect(lastEnvelope()).toMatchObject({ ok: false, error: { code: 'usage_error', exitCode: 2 } });
+      expect(process.exitCode).toBe(2);
+
+      process.exitCode = undefined;
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'run-code',
+      ]);
+      expect(lastEnvelope()).toMatchObject({ ok: false, error: { code: 'usage_error', exitCode: 2 } });
+      expect(process.exitCode).toBe(2);
+
+      process.exitCode = undefined;
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'run-code', 'return 1;', '--file', '/tmp/x.js',
+      ]);
+      expect(lastEnvelope()).toMatchObject({ ok: false, error: { code: 'usage_error', exitCode: 2 } });
+      expect(process.exitCode).toBe(2);
+
+      process.exitCode = undefined;
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'run-code', '--file', path.join(os.homedir(), 'missing-snippet.js'),
+      ]);
+      expect(lastEnvelope()).toMatchObject({
+        ok: false,
+        error: { code: 'file_not_found', hint: expect.any(String), exitCode: 2 },
+      });
+      expect(process.exitCode).toBe(2);
+    });
+
+    it('fails fast on an unclosed empty non-TTY stdin pipe without VITEST env, while explicit "-" waits for delayed chunks until EOF', async () => {
+      const page = new JsdomCliTestPage('<html><head><title>Pipe Test</title></head><body></body></html>');
+      openDoms.push(page.dom);
+      browserState.page = page;
+
+      const origStdin = process.stdin;
+      vi.stubEnv('VITEST', '');
+      const unclosedEmptyPipe = new PassThrough();
+      const delayedDashPipe = new PassThrough();
+      try {
+        Object.defineProperty(process, 'stdin', {
+          value: unclosedEmptyPipe,
+          configurable: true,
+        });
+        await createProgram('', '').parseAsync([
+          'node', 'opencli', 'browser', '--session', 'test', 'run-code',
+        ]);
+        expect(lastEnvelope()).toMatchObject({ ok: false, error: { code: 'usage_error', exitCode: 2 } });
+        expect(process.exitCode).toBe(2);
+
+        process.exitCode = undefined;
+        consoleLogSpy.mockClear();
+        Object.defineProperty(process, 'stdin', {
+          value: delayedDashPipe,
+          configurable: true,
+        });
+        setTimeout(() => {
+          delayedDashPipe.write('return (await page.title())');
+          setTimeout(() => {
+            delayedDashPipe.end(' + " (delayed)";');
+          }, 20);
+        }, 80);
+
+        await createProgram('', '').parseAsync([
+          'node', 'opencli', 'browser', '--session', 'test', 'run-code', '-',
+        ]);
+        expect(process.exitCode).toBeUndefined();
+        expect(lastData().result).toBe('Pipe Test (delayed)');
+      } finally {
+        unclosedEmptyPipe.destroy();
+        delayedDashPipe.destroy();
+        Object.defineProperty(process, 'stdin', { value: origStdin, configurable: true });
+      }
+    });
+
+    it('isolates browserLifecycle in withBrowserCommand so late dispatches after run-code --timeout hit command_expired', async () => {
+      const dispatchedInputs: string[] = [];
+      let expiredErrorCode: string | null = null;
+      let notifyLateAttempt!: () => void;
+      const lateAttempted = new Promise<void>((resolve) => {
+        notifyLateAttempt = resolve;
+      });
+
+      const page = new JsdomCliTestPage('<html><head><title>Scope</title></head><body></body></html>');
+      openDoms.push(page.dom);
+      const origEvaluate = page.evaluate.bind(page);
+      page.evaluate = (async (input: any, ...args: any[]) => {
+        try {
+          assertBrowserDispatch();
+        } catch (err) {
+          expiredErrorCode = (err as { code?: string })?.code ?? null;
+          notifyLateAttempt();
+          throw err;
+        }
+        dispatchedInputs.push(String(input));
+        return await origEvaluate(input, ...args);
+      }) as typeof page.evaluate;
+      browserState.page = page;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'run-code',
+        `async (page) => {
+          await new Promise((r) => setTimeout(r, 75));
+          await page.evaluate('"late-dispatch"');
+        }`,
+        '--timeout', '25ms',
+      ]);
+
+      // Outer standalone scope was never polluted and CLI returned TEMPFAIL (75)
+      const countAtTimeout = dispatchedInputs.length;
+      expect(browserCommandScope().timeout).toBeNull();
+      expect(browserCommandScope().expired).toBe(false);
+      expect(lastEnvelope()).toMatchObject({ ok: false, error: { exitCode: 75 } });
+      expect(process.exitCode).toBe(75);
+
+      // Late dispatch inside the timed-out snippet hits assertBrowserDispatch() -> command_expired
+      await lateAttempted;
+      expect(expiredErrorCode).toBe('command_expired');
+      expect(dispatchedInputs).toHaveLength(countAtTimeout);
+      expect(dispatchedInputs).not.toContain('"late-dispatch"');
+    });
+  });
+
+  describe('browser snapshot & upgraded state', () => {
+    it('forwards scoping and budget options ([target], --selector, --css, -i, --depth, --max-chars, semantic flags) and surfaces truncation metadata', async () => {
+      const snapshotMock = vi.fn().mockResolvedValue({
+        text: '[1] button "Save"\n… [truncated to 40 of 500 chars]',
+        truncated: true,
+        totalChars: 500,
+      });
+      browserState.page = {
+        session: 'test',
+        tabs: vi.fn().mockResolvedValue([{ page: 'tab-1', active: true }]),
+        getCurrentUrl: vi.fn().mockResolvedValue('https://app.example/form'),
+        snapshot: snapshotMock,
+      } as unknown as IPage;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'snapshot',
+        'role=main', '-i', '--depth', '4', '--max-chars', '40', '--compact',
+      ]);
+
+      expect(snapshotMock).toHaveBeenCalledWith({
+        viewportExpand: 2000,
+        source: 'dom',
+        target: 'role=main',
+        maxDepth: 4,
+        maxChars: 40,
+        returnMeta: true,
+        interactiveOnly: true,
+        compact: true,
+      });
+      expect(lastData()).toMatchObject({
+        url: 'https://app.example/form',
+        truncated: true,
+        total_chars: 500,
+        hint: expect.stringContaining('--max-chars'),
+      });
+
+      snapshotMock.mockClear().mockResolvedValue('source: ax\n---\n[1] button "Confirm"');
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'snapshot',
+        '--role', 'dialog', '--name', 'Confirm', '--exact', '--nth', '0', '--source', 'ax',
+      ]);
+      expect(snapshotMock).toHaveBeenCalledWith({
+        viewportExpand: 2000,
+        source: 'ax',
+        target: 'role=dialog[name="Confirm"][exact] >> nth=0',
+      });
+    });
+
+    it('rejects conflicting target selectors and semantic flags on snapshot before touching the page', async () => {
+      const snapshotMock = vi.fn();
+      browserState.page = {
+        session: 'test',
+        tabs: vi.fn().mockResolvedValue([{ page: 'tab-1', active: true }]),
+        snapshot: snapshotMock,
+      } as unknown as IPage;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'snapshot', 'main', '--selector', 'article',
+      ]);
+      expect(snapshotMock).not.toHaveBeenCalled();
+      expect(lastEnvelope().error.code).toBe('usage_error');
+      expect(process.exitCode).toBe(2);
+    });
+  });
+
+  describe('extended semantic flags, fixed --nth (0-based & -1), and atomic locatorInteract + changes', () => {
+    it('honors --nth 0 and --nth -1 with semantic locators across write and read commands instead of failing semantic_ambiguous', async () => {
+      const page = new JsdomCliTestPage(`
+        <!doctype html>
+        <html>
+          <body>
+            <button type="button" onclick="this.dataset.clicked='first'">Delete</button>
+            <button type="button" onclick="this.dataset.clicked='second'">Delete</button>
+            <button type="button" onclick="this.dataset.clicked='last'">Delete</button>
+            <input placeholder="Tag" value="" />
+            <input placeholder="Tag" value="" />
+          </body>
+        </html>
+      `);
+      openDoms.push(page.dom);
+      browserState.page = page;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'click', '--role', 'button', '--name', 'Delete', '--nth', '0',
+      ]);
+      expect(process.exitCode).toBeUndefined();
+      expect(lastData()).toMatchObject({ clicked: true, matches_n: 1 });
+      const buttons = page.dom.window.document.querySelectorAll('button');
+      expect((buttons[0] as HTMLElement).dataset.clicked).toBe('first');
+      expect((buttons[2] as HTMLElement).dataset.clicked).toBeUndefined();
+
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'click', '--role', 'button', '--name', 'Delete', '--nth', '-1',
+      ]);
+      expect(process.exitCode).toBeUndefined();
+      expect((buttons[2] as HTMLElement).dataset.clicked).toBe('last');
+
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'fill', '--placeholder', 'Tag', '--nth', '-1', 'release-v2',
+      ]);
+      expect(process.exitCode).toBeUndefined();
+      const inputs = page.dom.window.document.querySelectorAll('input');
+      expect(inputs[0]!.value).toBe('');
+      expect(inputs[1]!.value).toBe('release-v2');
+
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'get', 'value', '--placeholder', 'Tag', '--nth', '-1',
+      ]);
+      expect(lastData()).toMatchObject({ value: 'release-v2', matches_n: 1 });
+    });
+
+    it('validates malformed --nth BEFORE touching the page even when semantic flags are present', async () => {
+      const evaluate = vi.fn();
+      const locatorInteract = vi.fn();
+      browserState.page = {
+        session: 'test',
+        tabs: vi.fn().mockResolvedValue([{ page: 'tab-1', active: true }]),
+        evaluate,
+        locatorInteract,
+        click: vi.fn(),
+      } as unknown as IPage;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'click', '--role', 'button', '--name', 'Delete', '--nth', 'bad',
+      ]);
+      expect(evaluate).not.toHaveBeenCalled();
+      expect(locatorInteract).not.toHaveBeenCalled();
+      expect(lastEnvelope()).toMatchObject({ ok: false, error: { code: 'usage_error', exitCode: 2 } });
+    });
+
+    it('honors --from-nth and --to-nth with prefixed semantic locators on drag', async () => {
+      const evaluate = vi.fn()
+        .mockResolvedValueOnce({
+          matches_n: 2,
+          entries: [
+            { nth: 0, ref: 10, tag: 'div', role: 'button', text: 'Card', attrs: {}, visible: true },
+            { nth: 1, ref: 11, tag: 'div', role: 'button', text: 'Card', attrs: {}, visible: true },
+          ],
+        })
+        .mockResolvedValueOnce({
+          matches_n: 2,
+          entries: [
+            { nth: 0, ref: 20, tag: 'div', role: 'region', text: 'Lane', attrs: {}, visible: true },
+            { nth: 1, ref: 21, tag: 'div', role: 'region', text: 'Lane', attrs: {}, visible: true },
+          ],
+        });
+      const drag = vi.fn().mockResolvedValue({
+        dragged: true,
+        source: '11',
+        target: '21',
+        source_matches_n: 1,
+        target_matches_n: 1,
+        source_match_level: 'exact',
+        target_match_level: 'exact',
+      });
+      browserState.page = {
+        session: 'test',
+        tabs: vi.fn().mockResolvedValue([{ page: 'tab-1', active: true }]),
+        evaluate,
+        drag,
+      } as unknown as IPage;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'drag',
+        '--from-role', 'button', '--from-title', 'Card', '--from-exact', '--from-nth', '1',
+        '--to-role', 'region', '--to-placeholder', 'Lane', '--to-nth', '-1',
+      ]);
+
+      expect(process.exitCode).toBeUndefined();
+      expect(drag).toHaveBeenCalledWith('11', '21', { from: {}, to: {} });
+    });
+
+    it('routes semantic, Playwright-selector, and ref actions through atomic page.locatorInteract with compact changes, and falls back on legacy extensions', async () => {
+      const locatorInteract = vi.fn()
+        .mockResolvedValueOnce({
+          data: { clicked: true, matches_n: 1, match_level: 'exact', click_method: 'cdp' },
+          pageMeta: { url: 'https://app.example/saved', title: 'Saved', dialog: null },
+        })
+        .mockResolvedValueOnce({
+          data: { filled: true, verified: true, actual: 'hello', length: 5, mode: 'input', matches_n: 1, match_level: 'exact' },
+          pageMeta: {
+            url: 'https://app.example/saved',
+            title: 'Saved',
+            dialog: { type: 'confirm', open: true, message: 'Keep changes?' },
+          },
+        })
+        .mockResolvedValueOnce({
+          data: { selected: ['CA'], values: ['CA'], value: 'CA', matches_n: 1, match_level: 'exact' },
+          pageMeta: { url: 'https://app.example/saved', title: 'Saved', dialog: null },
+        })
+        .mockRejectedValueOnce(new Error('Unknown action: interact'));
+
+      const fallbackClick = vi.fn().mockResolvedValue({ matches_n: 1, match_level: 'exact', click_method: 'cdp' });
+      browserState.page = {
+        session: 'test',
+        tabs: vi.fn().mockResolvedValue([{ page: 'tab-1', active: true }]),
+        url: () => 'https://app.example/edit',
+        locatorInteract,
+        click: fallbackClick,
+      } as unknown as IPage;
+
+      // 1. Playwright selector string -> atomic click + navigated=true
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'click', 'role=button[name="Save"][exact]',
+      ]);
+      expect(locatorInteract).toHaveBeenNthCalledWith(
+        1,
+        'click',
+        { role: 'button', name: 'Save', exact: true },
+        {},
+      );
+      expect(lastData()).toEqual({
+        clicked: true,
+        target: 'role=button[name="Save"][exact]',
+        matches_n: 1,
+        match_level: 'exact',
+        click_method: 'cdp',
+        changes: {
+          url: 'https://app.example/saved',
+          title: 'Saved',
+          navigated: true,
+          dialog: null,
+        },
+      });
+
+      // 2. Snapshot ref e12 -> atomic fill + changes.dialog
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'fill', 'e12', 'hello',
+      ]);
+      expect(locatorInteract).toHaveBeenNthCalledWith(2, 'fill', { ref: '12' }, { value: 'hello' });
+      expect(lastData()).toMatchObject({
+        filled: true,
+        verified: true,
+        target: 'e12',
+        actual: 'hello',
+        changes: {
+          dialog: { type: 'confirm', open: true, message: 'Keep changes?' },
+        },
+      });
+
+      // 3. Semantic flags + --nth -> atomic select-option
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'select', '--label', 'Country', '--nth', '0', 'CA',
+      ]);
+      expect(locatorInteract).toHaveBeenNthCalledWith(
+        3,
+        'select-option',
+        { label: 'Country', nth: 0 },
+        { values: ['CA'] },
+      );
+      expect(lastData()).toMatchObject({ selected: 'CA', matches_n: 1 });
+
+      // 4. Legacy extension returning "Unknown action: interact" -> seamless fallback to page.click
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'click', 'e7',
+      ]);
+      expect(fallbackClick).toHaveBeenCalledWith('e7', {});
+      expect(lastData()).toMatchObject({ clicked: true, target: 'e7', matches_n: 1 });
+    });
+  });
+
+  describe('unified selector inputs across find, extract, and get html', () => {
+    it('supports positional [target], --selector, and --css consistently on find, extract, and get html', async () => {
+      const page = new JsdomCliTestPage(`
+        <!doctype html>
+        <html>
+          <head><title>Doc Guide</title></head>
+          <body>
+            <nav><a href="/home">Nav</a></nav>
+            <main><h1>Main Heading</h1><p>Guide paragraph content.</p></main>
+            <section class="card"><p>First card</p></section>
+            <section class="card"><p>Second card</p></section>
+          </body>
+        </html>
+      `);
+      openDoms.push(page.dom);
+      browserState.page = page;
+
+      // `browser extract "main"` (from docs/guide/browser-bridge.md)
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'extract', 'main',
+      ]);
+      expect(process.exitCode).toBeUndefined();
+      expect(lastData()).toMatchObject({
+        selector: 'main',
+        title: 'Doc Guide',
+        content: expect.stringContaining('Main Heading'),
+      });
+      expect(lastData().content).not.toContain('Nav');
+
+      // `browser find ".card"` (positional) and `browser find --selector ".card"`
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'find', '.card',
+      ]);
+      expect(lastData().matches_n).toBe(2);
+
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'find', '--selector', '.card',
+      ]);
+      expect(lastData().matches_n).toBe(2);
+
+      // `browser get html ".card" --nth 1` (positional + --nth)
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'get', 'html', '.card', '--nth', '1',
+      ]);
+      expect(lastData()).toContain('Second card');
+    });
+  });
+
+  describe('lifecycle, dialogs, navigation aliases, primitives, and wait upgrades', () => {
+    it('handles dialog status|accept|dismiss [--prompt] via page.handleDialog without leaking defaultPrompt', async () => {
+      const handleDialog = vi.fn()
+        .mockResolvedValueOnce({
+          open: true,
+          dialog: {
+            type: 'prompt',
+            message: 'Enter token',
+            url: 'https://app.example',
+            openedAt: 123,
+            defaultPrompt: 'TOP_SECRET_VALUE',
+          },
+        })
+        .mockResolvedValueOnce({
+          open: false,
+          handled: 'accept',
+          dialog: {
+            type: 'prompt',
+            message: 'Enter token',
+            url: 'https://app.example',
+            openedAt: 123,
+          },
+        });
+      browserState.page = {
+        session: 'test',
+        tabs: vi.fn().mockResolvedValue([{ page: 'tab-1', active: true }]),
+        handleDialog,
+      } as unknown as IPage;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'dialog',
+      ]);
+      expect(handleDialog).toHaveBeenNthCalledWith(1, 'status', undefined);
+      expect(lastData()).toEqual({
+        open: true,
+        dialog: { type: 'prompt', message: 'Enter token', url: 'https://app.example', openedAt: 123 },
+      });
+      expect(JSON.stringify(lastData())).not.toContain('TOP_SECRET_VALUE');
+
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'dialog', 'accept', '--prompt', 'confirmed',
+      ]);
+      expect(handleDialog).toHaveBeenNthCalledWith(2, 'accept', 'confirmed');
+      expect(lastData()).toMatchObject({ open: false, handled: 'accept' });
+    });
+
+    it('supports finish (--close default, --handoff, --keep) and tab finish, and rejects conflicting flags', async () => {
+      const finishSession = vi.fn().mockImplementation(async (opts?: { mode?: 'close' | 'handoff'; keepPages?: string[] }) => ({
+        finished: true,
+        session: 'test',
+        mode: opts?.mode ?? 'close',
+        ownership: 'owned',
+        handedOffPages: opts?.mode === 'handoff' ? ['tab-1'] : (opts?.keepPages ?? []),
+        closedPages: opts?.mode === 'handoff' ? [] : ['tab-2'],
+      }));
+      browserState.page = {
+        session: 'test',
+        tabs: vi.fn().mockResolvedValue([{ page: 'tab-1', active: true }]),
+        finishSession,
+      } as unknown as IPage;
+
+      // Default mode is --close
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'finish',
+      ]);
+      expect(finishSession).toHaveBeenNthCalledWith(1, { mode: 'close' });
+      expect(lastData()).toMatchObject({ finished: true, mode: 'close', closedPages: ['tab-2'] });
+
+      // --close --keep tab-1
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'finish', '--close', '--keep', 'tab-1',
+      ]);
+      expect(finishSession).toHaveBeenNthCalledWith(2, { mode: 'close', keepPages: ['tab-1'] });
+
+      // tab finish --handoff
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'tab', 'finish', '--handoff',
+      ]);
+      expect(finishSession).toHaveBeenNthCalledWith(3, { mode: 'handoff' });
+      expect(lastData()).toMatchObject({ finished: true, mode: 'handoff', handedOffPages: ['tab-1'] });
+
+      // Conflicting --handoff --close
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'finish', '--handoff', '--close',
+      ]);
+      expect(finishSession).toHaveBeenCalledTimes(3);
+      expect(lastEnvelope().error.code).toBe('usage_error');
+      expect(process.exitCode).toBe(2);
+    });
+
+    it('forwards --page / --tab-id and --url into bindTab and rejects invalid or conflicting flags before connecting', async () => {
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'bind', '--page', 'target-4', '--url', 'https://mail.example',
+      ]);
+      expect(mockBindTab).toHaveBeenCalledWith('test', {
+        page: 'target-4',
+        url: 'https://mail.example',
+      });
+
+      mockBindTab.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'bind', '--tab-id', '42', '--url', 'https://mail.example',
+      ]);
+      expect(mockBindTab).toHaveBeenCalledWith('test', {
+        bindTabId: 42,
+        url: 'https://mail.example',
+      });
+
+      mockBrowserConnect.mockClear();
+      mockBindTab.mockClear();
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'bind', '--page', 'target-4', '--tab-id', '4',
+      ]);
+      expect(mockBrowserConnect).not.toHaveBeenCalled();
+      expect(mockBindTab).not.toHaveBeenCalled();
+      expect(lastEnvelope().error.code).toBe('usage_error');
+      expect(process.exitCode).toBe(2);
+
+      mockBrowserConnect.mockClear();
+      mockBindTab.mockClear();
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'bind', '--tab-id', 'not-a-number',
+      ]);
+      expect(mockBrowserConnect).not.toHaveBeenCalled();
+      expect(mockBindTab).not.toHaveBeenCalled();
+      expect(lastEnvelope().error.code).toBe('usage_error');
+      expect(process.exitCode).toBe(2);
+    });
+
+    it('supports goto, reload, forward, clear, scroll-to, and press (untargeted, selector-targeted, and semantic-targeted) while keeping keys working', async () => {
+      const goto = vi.fn().mockResolvedValue(undefined);
+      const evaluate = vi.fn().mockResolvedValue(undefined);
+      const wait = vi.fn().mockResolvedValue(undefined);
+      const fillText = vi.fn().mockResolvedValue({
+        filled: true,
+        verified: true,
+        expected: '',
+        actual: '',
+        length: 0,
+        matches_n: 1,
+        match_level: 'exact',
+      });
+      const scrollTo = vi.fn().mockResolvedValue({ scrolledTo: true, matches_n: 1, match_level: 'exact' });
+      const focus = vi.fn().mockResolvedValue({ focused: true, matches_n: 1, match_level: 'exact' });
+      const pressKey = vi.fn().mockResolvedValue(undefined);
+
+      browserState.page = {
+        session: 'test',
+        tabs: vi.fn().mockResolvedValue([{ page: 'tab-1', active: true }]),
+        getActivePage: vi.fn().mockReturnValue('tab-1'),
+        getCurrentUrl: vi.fn().mockResolvedValue('https://app.example/next'),
+        startNetworkCapture: vi.fn().mockResolvedValue(true),
+        goto,
+        evaluate,
+        wait,
+        fillText,
+        scrollTo,
+        focus,
+        pressKey,
+      } as unknown as IPage;
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'goto', 'https://app.example/next',
+      ]);
+      expect(goto).toHaveBeenCalledWith('https://app.example/next');
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'forward',
+      ]);
+      expect(evaluate).toHaveBeenCalledWith('history.forward()');
+
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'reload',
+      ]);
+      expect(evaluate).toHaveBeenCalledWith('location.reload()');
+
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'clear', '#q',
+      ]);
+      expect(fillText).toHaveBeenCalledWith('#q', '', {});
+      expect(lastData()).toMatchObject({ cleared: true, filled: true, verified: true, actual: '' });
+
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'scroll-to', '#footer',
+      ]);
+      expect(scrollTo).toHaveBeenCalledWith('#footer', {});
+      expect(lastData()).toMatchObject({ scrolled: true, target: '#footer', matches_n: 1 });
+
+      // Untargeted press, selector-targeted press, semantic-targeted press, and legacy keys
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'press', 'Enter',
+      ]);
+      expect(pressKey).toHaveBeenLastCalledWith('Enter');
+      expect(lastData()).toEqual({ pressed: true, key: 'Enter' });
+
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'press', '#q', 'Escape',
+      ]);
+      expect(focus).toHaveBeenCalledWith('#q', {});
+      expect(pressKey).toHaveBeenLastCalledWith('Escape');
+      expect(lastData()).toMatchObject({ pressed: true, key: 'Escape', target: '#q' });
+
+      evaluate.mockResolvedValueOnce({
+        matches_n: 1,
+        entries: [{ nth: 0, ref: 15, tag: 'input', role: 'textbox', text: '', attrs: {}, visible: true }],
+      });
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'press', '--role', 'textbox', '--name', 'Search', 'Enter',
+      ]);
+      expect(focus).toHaveBeenLastCalledWith('15', {});
+      expect(pressKey).toHaveBeenLastCalledWith('Enter');
+
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'keys', 'Tab',
+      ]);
+      expect(pressKey).toHaveBeenLastCalledWith('Tab');
+      expect(lastData()).toBe('Pressed: Tab');
+    });
+
+    it('parses wait --timeout durations with units (5s -> 5000ms) and supports --state, semantic locators, and wait url', async () => {
+      const wait = vi.fn().mockResolvedValue(undefined);
+      const waitForURL = vi.fn().mockResolvedValue(undefined);
+      const locatorInteract = vi.fn().mockResolvedValue({
+        data: { waited: true, state: 'hidden', matches_n: 0 },
+      });
+      browserState.page = {
+        session: 'test',
+        tabs: vi.fn().mockResolvedValue([{ page: 'tab-1', active: true }]),
+        getCurrentUrl: vi.fn().mockResolvedValue('https://app.example/dashboard'),
+        wait,
+        waitForURL,
+        locatorInteract,
+      } as unknown as IPage;
+
+      // Regression: `--timeout 5s` must parse to 5000ms (5s on page.wait), NOT 5ms (0.005s)!
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'wait', 'selector', '.loaded', '--timeout', '5s',
+      ]);
+      expect(wait).toHaveBeenCalledWith({ selector: '.loaded', timeout: 5 });
+
+      // Semantic locator wait with `--state hidden` and `--timeout 5s` -> timeoutMs: 5000
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'wait', '--role', 'dialog', '--state', 'hidden', '--timeout', '5s',
+      ]);
+      expect(locatorInteract).toHaveBeenCalledWith(
+        'wait',
+        { role: 'dialog' },
+        { state: 'hidden', timeoutMs: 5000 },
+      );
+      expect(lastData()).toMatchObject({ waited: true, state: 'hidden', locator: { role: 'dialog' } });
+
+      // `wait url <pattern>` via page.waitForURL
+      consoleLogSpy.mockClear();
+      await createProgram('', '').parseAsync([
+        'node', 'opencli', 'browser', '--session', 'test', 'wait', 'url', '**/dashboard*', '--timeout', '4s',
+      ]);
+      expect(waitForURL).toHaveBeenCalledWith('**/dashboard*', { timeout: 4000 });
+      expect(lastData()).toEqual({
+        waited: true,
+        type: 'url',
+        pattern: '**/dashboard*',
+        url: 'https://app.example/dashboard',
+      });
+    });
   });
 });

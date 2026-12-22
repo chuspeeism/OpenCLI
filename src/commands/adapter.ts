@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EXIT_CODES } from '../errors.js';
+import { CliError, EXIT_CODES } from '../errors.js';
 import { filterDirectoryEntries, isDirectoryEntrySync, isDirectoryOrDanglingLinkEntry, isFileEntrySync } from '../fs-dirent.js';
 import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { findPackageRoot, getBuiltEntryCandidates } from '../package-paths.js';
@@ -302,7 +302,13 @@ cli({
     .action(async target => {
       const { validateClisWithTarget } = await import('../validate.js');
       const report = validateClisWithTarget(target);
-      if (!report.ok) { emitFailure({ code: 'validation_failed', message: `${report.errors} definition errors`, details: report }); return; }
+      if (!report.ok) {
+        const failure = report.commands === 0
+          ? new CliError('validation_failed', report.results[0].errors[0], 'Run opencli list to check the site and command names.',
+            target === undefined ? EXIT_CODES.CONFIG_ERROR : EXIT_CODES.USAGE_ERROR)
+          : new CliError('validation_failed', `${report.errors} definition errors`, 'Inspect the errors in the validation report.');
+        return emitFailure(Object.assign(failure, { details: report }));
+      }
       emitResult(report);
     });
 
@@ -341,7 +347,7 @@ cli({
         try {
           result = JSON.parse(execFileSync(invocation.binary, args, {
             cwd: invocation.cwd, timeout: 30_000, encoding: 'utf-8', env: process.env,
-            stdio: ['ignore', 'pipe', 'pipe'], ...(invocation.shell ? { shell: true } : {}),
+            stdio: ['ignore', 'pipe', 'pipe'],
           }));
         } catch (error) {
           const failure = error as { stdout?: string; signal?: string };
@@ -371,7 +377,6 @@ export interface BrowserVerifyInvocation {
   binary: string;
   args: string[];
   cwd: string;
-  shell?: boolean;
 }
 
 export { findPackageRoot };
@@ -382,7 +387,6 @@ export function resolveBrowserVerifyInvocation(opts: {
   fileExists?: (path: string) => boolean;
   readFile?: (path: string) => string;
 } = {}): BrowserVerifyInvocation {
-  const platform = opts.platform ?? process.platform;
   const fileExists = opts.fileExists ?? fs.existsSync;
   const readFile = opts.readFile ?? ((filePath: string) => fs.readFileSync(filePath, 'utf-8'));
   const projectRoot = opts.projectRoot ?? findPackageRoot(CLI_FILE, fileExists);
@@ -402,20 +406,19 @@ export function resolveBrowserVerifyInvocation(opts: {
     throw new Error(`Could not find opencli entrypoint under ${projectRoot}. Expected built entry from package.json or src/main.ts.`);
   }
 
-  const localTsxBin = path.join(projectRoot, 'node_modules', '.bin', platform === 'win32' ? 'tsx.cmd' : 'tsx');
-  if (fileExists(localTsxBin)) {
+  // Run tsx directly via Node (no `.cmd` wrapper or shell invocation on Windows).
+  const localTsxCli = path.join(projectRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  if (fileExists(localTsxCli)) {
     return {
-      binary: localTsxBin,
-      args: [sourceEntry],
+      binary: process.execPath,
+      args: [localTsxCli, sourceEntry],
       cwd: projectRoot,
-      ...(platform === 'win32' ? { shell: true } : {}),
     };
   }
 
   return {
-    binary: platform === 'win32' ? 'npx.cmd' : 'npx',
-    args: ['tsx', sourceEntry],
+    binary: process.execPath,
+    args: ['--import', 'tsx/esm', sourceEntry],
     cwd: projectRoot,
-    ...(platform === 'win32' ? { shell: true } : {}),
   };
 }

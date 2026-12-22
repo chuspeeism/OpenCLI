@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { captureCommandOutput, type CommandOutputCapture, emitFailure, emitResult } from './command-output.js';
+import { emitFailure, emitResult } from './command-output.js';
 import { CliError } from './errors.js';
 let output: ReturnType<typeof vi.spyOn>;
 beforeEach(() => { output = vi.spyOn(console, 'log').mockImplementation(() => {}); process.exitCode = undefined; });
@@ -26,6 +26,15 @@ describe('CLI result contract', () => {
     emitFailure({ ok: false, error: { code: 'ARGUMENT', message: 'Invalid input', hint: 'Use --help', exitCode: 2 }, trace });
     expect(result()).toMatchObject({ ok: false, error: { code: 'ARGUMENT', hint: 'Use --help', exitCode: 2 }, trace });
   });
+  it('carries an uncertain result through a wrapper and a child envelope', () => {
+    const error = new CliError('COMMAND_EXEC', 'Pre-navigation failed');
+    error.cause = Object.assign(new Error('Interrupted'), { code: 'command_result_unknown' });
+    emitFailure(error);
+    const child = result();
+    expect(child.error).toMatchObject({ code: 'COMMAND_EXEC', outcome: 'unknown' });
+    emitFailure(child);
+    expect(result().error).toMatchObject({ code: 'COMMAND_EXEC', outcome: 'unknown' });
+  });
   it('keeps malformed error codes from breaking serialization', () => {
     emitFailure({ code: 42, message: 'External adapter failure' });
     expect(result().error).toMatchObject({ code: 'UNKNOWN', message: 'External adapter failure' });
@@ -35,21 +44,8 @@ describe('CLI result contract', () => {
     expect(result().error).toMatchObject({ code: 'usage_error', exitCode: 2 });
     expect(process.exitCode).toBe(2);
   });
-  it.each(['command_result_unknown', 'command_lost', 'result_evicted', 'outcome_unknown', 'detached_mid_command', 'cdp_timeout'])('marks unknown write outcomes: %s', code => {
+  it.each(['command_result_unknown', 'command_lost', 'result_evicted', 'outcome_unknown', 'detached_mid_command', 'cdp_timeout', 'chrome_call_timeout'])('marks unknown write outcomes: %s', code => {
     emitFailure({ code, message: 'Inspect state before retrying' });
     expect(result().error.outcome).toBe('unknown');
   });
-});
-
-it('isolates concurrent output captures and does not retain unrelated output', async () => {
-  const first: CommandOutputCapture = {}, second: CommandOutputCapture = {};
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const pending = captureCommandOutput(first, async () => { emitResult('first'); await gate; emitResult('last'); });
-  await captureCommandOutput(second, async () => { emitFailure(new CliError('TEST', 'failure')); release(); });
-  await pending;
-  emitResult('outside');
-  expect(first).toEqual({ result: 'last' });
-  expect(second).toMatchObject({ error: { code: 'TEST', message: 'failure' } });
-  expect(second.result).toBeUndefined();
 });

@@ -115,13 +115,16 @@ URLs, query parameters, headers and bodies all receive the same per-item context
 array, and `args` contains command arguments. `forEach: true` requires an array;
 an empty array produces `[]` without making requests. Use `forEach: false` to
 force a single request, for example to send an entire array as one JSON body.
-When omitted, existing implicit per-item URL fetching continues to apply.
+When omitted, OpenCLI infers batching from `item` or `index` references in URL
+template expressions. A literal `/items` path, `args.item`, object keys and local callback parameters make one request.
+
+Set `timeout` in seconds for each request, including reading the body. Defaults are
+30 seconds in Node and 15 seconds in the browser. The command deadline still applies.
 
 Concurrency defaults to 5 and must be a positive integer. Results retain input
 order even if requests finish out of order. Batch HTTP or network failures occupy
 their result slot as `{ error: '...' }`; successful requests are not repeated.
-Body serialization completes before sending begins, so an undefined or
-unserializable body fails the whole batch before any requests are issued.
+OpenCLI serializes all bodies before dispatch. Undefined fields, nonfinite numbers and other values that cannot be represented as JSON fail the whole batch. Use an explicit `null` for a known empty value.
 Browser batches run in one evaluation and include the browser's credentials.
 
 ## Access Metadata
@@ -157,7 +160,7 @@ for context, the full pattern table, and how to add an id to a listing.
 |----------|----------|----------|
 | Public | `Strategy.PUBLIC` | No auth needed |
 | Cookie | `Strategy.COOKIE` | Browser session cookies |
-| Intercept | `Strategy.INTERCEPT` | Capture browser requests/responses |
+| Intercept | `Strategy.INTERCEPT` | Observe new responses in the current document |
 | UI | `Strategy.UI` | Drive authenticated browser UI |
 
 ## Browser Session Reuse
@@ -206,16 +209,79 @@ pool has active runs or waiters. A policy can change after the pool is idle.
 Manual slot-session commands are rejected while a run holds that slot; runs
 must acquire their own slot and cannot reuse a run identity in another pool.
 
-## The `page` Object
+## The `page` Object & Playwright `Locator` API
 
-The `page` parameter provides browser interaction methods:
+For `Strategy.UI` flows, stateful composers, and DOM interactions, `page` exposes Playwright-aligned `Locator` chains and page methods backed by atomic Browser Bridge / Direct CDP actionability checks (auto-piercing open Shadow DOM and inline frames):
+
+```typescript
+// Semantic & structural locators (prefer structural or multi-locale regex over single-locale labels)
+await page.getByPlaceholder(/Search|搜索/i).fill(String(query));
+await page.getByRole('button', { name: /Save|保存/i, exact: true }).click();
+await page.locator('[data-testid="composer-input"]').press('Enter');
+
+// Chaining, filtering, and reading
+const rows = page.locator('[data-testid="result-card"]').filter({ hasText: 'Published' });
+await rows.first().waitFor({ state: 'visible', timeout: 8000 });
+const titles = await rows.locator('h3').allInnerTexts();
+const treeYaml = await page.ariaSnapshot({ maxDepth: 6, maxChars: 20000 });
+```
+
+### Locator Factories, Chaining, and Actions
+
+- **Factories on `page` (and chainable on `Locator`)**:
+  - `page.locator(selector, { hasText?, hasNotText?, has? })` — CSS or Playwright selector string (`'role=button[name="Save"]'`, `'dialog >> text="Confirm"'`)
+  - `page.getByRole(role, { name?, exact?, level?, checked?, disabled?, expanded?, pressed?, selected? })`
+  - `page.getByText(text, { exact? })`, `page.getByLabel(text, { exact? })`, `page.getByPlaceholder(text, { exact? })`
+  - `page.getByAltText(text, { exact? })`, `page.getByTitle(text, { exact? })`, `page.getByTestId(testId)`
+  - `page.getByRef('e12')` — target a snapshot `[ref=e12]` handle directly
+  - `page.frameLocator(selectorOrIndex)` — scope locators into an iframe
+- **Refinement**: `.filter({ hasText?, hasNotText?, has? })`, `.first()`, `.last()`, `.nth(index)`
+- **Terminal actions** (default auto-wait `timeout: 8000` ms, trusted CDP input): `.click()`, `.dblclick()`, `.hover()`, `.focus()`, `.fill(value)`, `.clear()`, `.press(key)`, `.pressSequentially(text, { delay? })`, `.check()`, `.uncheck()`, `.selectOption(values)`, `.setInputFiles(files)`, `.scrollIntoViewIfNeeded()`
+- **Reads & state queries**: `.textContent()`, `.innerText()`, `.innerHTML()`, `.inputValue()`, `.getAttribute(name)`, `.all()`, `.allTextContents()`, `.allInnerTexts()`, `.isVisible()`, `.isHidden()`, `.isEnabled()`, `.isDisabled()`, `.isChecked()`, `.count()`, `.boundingBox()`, `.waitFor({ state?, timeout? })`, `.ariaSnapshot(opts?)`
+
+### Page-Level Primitives
 
 - `page.goto(url)` — Navigate to a URL
-- `page.evaluate(fn, ...args)` — Execute a serializable function in the page context. Pass Node-side values through JSON-serializable args; the function cannot close over local variables.
-- `page.evaluate(script)` — Execute a raw JavaScript string in the page context. Prefer function form for new adapter code.
-- `page.waitForSelector(selector)` — Wait for an element
-- `page.click(selector)` — Click an element
-- `page.type(selector, text)` — Type text into an input
+- `page.evaluate(fn, ...args)` — Execute a serializable function in the page context with JSON-serializable arguments (prefer over raw JS strings; functions cannot close over Node variables)
+- `page.fill(selector, value)` / `page.clear(selector)` / `page.type(selector, text)` / `page.press(selector, key)` (or 1-arg `page.press('Enter')`)
+- `page.click(selector)` / `page.dblclick(selector)` / `page.check(selector)` / `page.uncheck(selector)` / `page.selectOption(selector, values)` / `page.setInputFiles(selector, files)` / `page.pasteFiles(files, opts?)`
+- `page.ariaSnapshot(opts?)`, `page.title()`, `page.url()`, `page.content()`, `page.keyboard`, `page.mouse`
+
+### Timeout Unit Boundary: Milliseconds vs. Legacy Seconds
+
+> **⚠️ Critical Unit Contract**: Playwright-named `Locator` and `waitFor*` methods always take **milliseconds**, whereas legacy `page.wait(...)` and `page.sleep(...)` take **seconds (`<= 30`)**.
+
+- **Milliseconds (`ms`) — Canonical Playwright Waits & Locators**:
+  - `await page.waitForSelector('[data-testid="card"]', { state: 'visible', timeout: 8000 })` (`visible` | `hidden` | `attached` | `detached`)
+  - `await page.waitForURL(/\/dashboard/, { timeout: 10000 })`
+  - `await page.waitForFunction((min) => document.querySelectorAll('.item').length >= min, 5, { timeout: 8000 })`
+  - `await page.waitForLoadState('domcontentloaded', { timeout: 10000 })`
+  - `await page.getByRole('button', { name: 'Submit' }).click({ timeout: 8000 })`
+- **Seconds (`s`, `0..30`) — Legacy `page.wait` / `page.sleep`**:
+  - `await page.wait({ selector: '.ready', timeout: 15 })` or `await page.wait(2)` / `await page.sleep(2)`
+  - Passing bare strings (`page.wait('networkidle')`), multi-arg selector calls, conditionless `{ timeout }` objects, or numeric literals `> 30` throws `ArgumentError` at runtime and fails the CI AST gate in `src/package-exports.test.ts`.
+
+## Cross-origin Signed APIs (Uploads)
+
+Some sites give the page short-lived cloud credentials (STS) and then talk to a
+separate cloud OpenAPI host directly, typically for image, video or object
+uploads. Calling that host from the page with
+`page.evaluate(fetch(url, { credentials: 'include' }))` does not work: the host
+is another origin, cookies are not what authorizes the request, and the request
+is unsigned. The browser reports only an opaque `TypeError: Failed to fetch`.
+
+- Fetch the credentials in the page (same origin), then make the OpenAPI call
+  from Node and sign it there. `clis/douyin/_shared/vod-upload.js` exports
+  `computeAws4Headers`, which takes the signing `service`.
+- Take service or space identifiers from the site's own uploader config instead
+  of hard-coding a value seen once. They change when the site's frontend does;
+  name the constant and say where it came from.
+- Check the response body as well as the HTTP status: upload hosts often answer
+  200 with an error code in the JSON.
+
+## Short options
+
+A named argument such as `{ name: 'limit', short: 'l', type: 'int', valueRequired: true }` accepts both `-l 10` and `--limit 10`. Both populate `kwargs.limit`. Use one unique ASCII letter per command. The CLI reserves `-f`, `-v` and `-h`. Digits remain available for negative positional values.
 
 ## The `kwargs` Object
 
@@ -246,8 +312,11 @@ Use the `opencli-adapter-author` skill plus the `opencli browser *` primitives t
 ```bash
 # Recon on the target site
 opencli browser --session research open https://example.com
-opencli browser --session research network
-opencli browser --session research state
+opencli browser --session research network --static
+opencli browser --session research snapshot -i
+
+# Prototype multi-step UI logic with Playwright locators
+opencli browser --session research run-code 'async (page) => await page.title()'
 
 # Scaffold + verify
 opencli adapter init mysite/trending

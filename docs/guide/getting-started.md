@@ -62,30 +62,48 @@ All built-in commands support `--format` / `-f`:
 ```bash
 opencli bilibili hot -f table   # Rich terminal table
 opencli bilibili hot -f json    # JSON (pipe to jq or LLMs)
+opencli bilibili hot -f jsonl   # one JSON record per line
 opencli bilibili hot -f yaml    # YAML (human-readable)
 opencli bilibili hot -f md      # Markdown
 opencli bilibili hot -f csv     # CSV
 opencli bilibili hot -v         # Verbose: show pipeline debug
 ```
 
+Use `-f jsonl` to process each result independently without unwrapping the JSON
+envelope. An empty list produces no lines. Failures retain the JSON error envelope on stdout and a nonzero exit code.
+
 ### Tab Completion
 
 OpenCLI supports intelligent tab completion to speed up command input:
 
+For **Zsh**, add this block to `~/.zshrc` after any shell framework setup.
+It initializes Zsh completion only if the framework hasn't already loaded it.
+
+```zsh
+if (( ! $+functions[compdef] )); then
+  autoload -Uz compinit && compinit
+fi
+eval "$(opencli completion zsh)"
+```
+
+For **Bash** or **Fish**, use the line for your shell:
+
 ```bash
 # Add shell completion to your startup config
-echo 'eval "$(opencli completion zsh)"' >> ~/.zshrc              # Zsh
 echo 'eval "$(opencli completion bash)"' >> ~/.bashrc            # Bash
 echo 'opencli completion fish | source' >> ~/.config/fish/config.fish  # Fish
+```
 
-# Restart your shell, then press Tab to complete:
+Then restart your shell and try Tab:
+
+```text
 opencli [Tab]          # Complete site names (bilibili, zhihu, twitter...)
 opencli bilibili [Tab] # Complete commands (hot, search, me, download...)
 ```
 
 The completion includes:
 - All available sites and adapters
-- Built-in commands (list, validate, verify, browser, doctor, plugin...)
+- Built-in commands (list, browser, adapter, auth, profile, daemon, skills, doctor...)
 - Command aliases
 - Real-time updates as you add new adapters
 
@@ -93,7 +111,6 @@ The completion includes:
 
 - [Installation details](/guide/installation)
 - [Browser Bridge setup](/guide/browser-bridge)
-- [Extending OpenCLI — custom commands and plugins](/guide/extending-opencli)
-- [Plugins — extend with community adapters](/guide/plugins)
+- [Extending OpenCLI — custom adapters, browser run-code, and skills](/guide/extending-opencli)
 - [All available adapters](/adapters/)
 - [For developers / AI agents](/developer/contributing)
